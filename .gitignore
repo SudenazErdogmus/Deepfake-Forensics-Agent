@@ -1,0 +1,7 @@
+.env
+__pycache__/
+venv/
+.venv/
+
+temp_*.png
+uploaded_image.png
