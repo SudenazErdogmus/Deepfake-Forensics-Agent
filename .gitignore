@@ -5,3 +5,7 @@ venv/
 
 temp_*.png
 uploaded_image.png
+
+data/
+checkpoints/
+runs/
