@@ -1,157 +1,303 @@
 import json
-import os
+import time
 import urllib.request
-from dotenv import load_dotenv
-from google import genai
-from google.genai import types
 
-from tools.forensics_tools import analyze_metadata, perform_ela, analyze_frequency
+from pathlib import Path
+from threading import Lock
 
-load_dotenv()
-
-TOOL_MAP = {
-    "analyze_metadata": analyze_metadata,
-    "perform_ela": perform_ela,
-    "analyze_frequency": analyze_frequency,
-}
-
-SYSTEM_PROMPT = (
-    "Sen bir Adli Görüntü Analizi (Image Forensics) Uzmanısın. "
-    "Verilen görselin deepfake veya manipülasyon olup olmadığını anlamak için "
-    "elindeki araçları (analyze_metadata, perform_ela, analyze_frequency) kullan. "
-    "Tüm kanıtları birleştirerek Türkçe, net, maddeli ve gerekçeli bir adli analiz raporu yaz."
+from tools.forensics_tools import (
+    analyze_metadata,
+    perform_ela,
+    analyze_frequency,
 )
 
-
-def _run_tools_locally(image_path: str) -> tuple[list, dict]:
-    """Üç adli görüntü işleme aracını yerelde çalıştırır ve trace listesi döner."""
-    trace = []
-    results = {}
-    for name, func in TOOL_MAP.items():
-        res = func(image_path)
-        results[name] = res
-        trace.append({"tool": name, "args": {"image_path": image_path}, "result": res})
-    return trace, results
+from inference import run_deepfake_inference
 
 
-def _call_ollama(prompt: str) -> str | None:
-    """Bilgisayarda çalışan Ollama servisinden ilk yüklü modeli bulup yanıt alır."""
-    try:
-        with urllib.request.urlopen("http://localhost:11434/api/tags", timeout=3) as resp:
-            tags_data = json.loads(resp.read().decode("utf-8"))
-        models = tags_data.get("models", [])
-        if not models:
-            return None
+ANALYSIS_LOCK = Lock()
 
-        model_name = models[0]["name"]
-        payload = json.dumps({
-            "model": model_name,
-            "prompt": prompt,
-            "stream": False,
-        }).encode("utf-8")
+TOOLS = {
+    "EXIF": analyze_metadata,
+    "ELA": perform_ela,
+    "FFT": analyze_frequency,
+}
 
-        req = urllib.request.Request(
-            "http://localhost:11434/api/generate",
-            data=payload,
-            headers={"Content-Type": "application/json"},
-            method="POST",
-        )
-        with urllib.request.urlopen(req, timeout=120) as resp:
-            data = json.loads(resp.read().decode("utf-8"))
-            text = data.get("response", "").strip()
-            return f"*[Yerel Ollama ({model_name}) ile üretildi]*\n\n{text}" if text else None
-    except Exception:
+OLLAMA_MODEL = "qwen2.5:3b"
+
+
+def read_evidence(result, key):
+    if not result.get("success"):
         return None
 
+    path = result.get(key)
 
-def _build_local_report(results: dict) -> str:
-    """Hem Gemini hem Ollama erişilemezse araç çıktılarından temiz bir rapor oluşturur."""
-    meta = results.get("analyze_metadata", {})
-    ela = results.get("perform_ela", {})
-    fft = results.get("analyze_frequency", {})
+    if path and Path(path).is_file():
+        return Path(path).read_bytes()
 
-    return (
-        "*[Yerel Analiz Motoru ile üretildi — Bulut/Ollama erişimi yok]*\n\n"
-        "### 1. Metadata (EXIF) Bulguları\n"
-        f"- **Özet:** `{json.dumps(meta, ensure_ascii=False)}`\n\n"
-        "### 2. ELA (Hata Seviyesi Analizi) Bulguları\n"
-        f"- **Skorlar:** `{json.dumps(ela, ensure_ascii=False)}`\n\n"
-        "### 3. FFT (Frekans Spektrumu) Bulguları\n"
-        f"- **Spektrum:** `{json.dumps(fft, ensure_ascii=False)}`\n\n"
-        "### Genel Değerlendirme\n"
-        "Yukarıdaki görsel kanıtları (ELA parlak bölgeleri ve FFT yüksek frekans desenleri) "
-        "birlikte inceleyerek manipülasyon şüphesini değerlendirebilirsiniz."
-    )
+    return None
 
 
-def run_forensics_agent(image_path: str) -> dict:
-    if not os.path.exists(image_path):
-        return {
-            "report": f"Hata: Görüntü dosyası bulunamadı ({image_path}).",
-            "trace": [],
-            "ela_image": "temp_ela.png",
-            "fft_image": "temp_fft.png",
-        }
+def build_report(results, model_result):
+    sections = [
+        "# Adli Görüntü Analiz Raporu",
+        "## Derin öğrenme değerlendirmesi",
+    ]
 
-    api_key = os.getenv("GEMINI_API_KEY", "").strip()
+    selected = model_result.get("selected_model")
+
+    prediction = model_result.get(
+        "predictions", {}
+    ).get(selected)
+
+    if prediction:
+        label = (
+            "Manipülasyon şüphesi"
+            if prediction["prediction"] == "fake"
+            else "Gerçek sınıfına eğilim"
+        )
+
+        sections.extend([
+            f"- Model: {prediction['model_name']}",
+            f"- Model kararı: **{label}**",
+            (
+                f"- Sahte sınıfı skoru: "
+                f"%{prediction['fake_score'] * 100:.2f}"
+            ),
+            (
+                f"- Gerçek sınıfı skoru: "
+                f"%{prediction['real_score'] * 100:.2f}"
+            ),
+            "- Karar eşiği: 0.50",
+        ])
+    else:
+        sections.append(
+            model_result.get(
+                "message",
+                "Geçerli model tahmini oluşturulamadı.",
+            )
+        )
+
+    for name in ["EXIF", "ELA", "FFT"]:
+        result = results.get(name, {})
+
+        sections.append(f"## {name} bulguları")
+
+        if result.get("success"):
+            sections.append(
+                str(
+                    result.get(
+                        "summary",
+                        "Analiz tamamlandı.",
+                    )
+                )
+            )
+        else:
+            sections.append(
+                "Analiz gerçekleştirilemedi: "
+                + str(result.get("error", "Bilinmiyor"))
+            )
+
+    sections.extend([
+        "## Sonuç ve sınırlılıklar",
+        (
+            "Derin öğrenme modeli yüz manipülasyonları "
+            "üzerinde eğitilmiştir. Model skorları "
+            "kesin doğruluk olasılıkları değildir."
+        ),
+        (
+            "EXIF, ELA ve FFT destekleyici teknik "
+            "bulgulardır. Tek başlarına bir görüntünün "
+            "gerçek veya deepfake olduğunu kanıtlamazlar."
+        ),
+        (
+            "Grad-CAM modelin karar bölgelerini gösterir; "
+            "manipülasyonun kesin konumunu belirlemez."
+        ),
+    ])
+
+    return "\n\n".join(sections)
+
+
+def run_forensics_agent(
+    image_path,
+    model_name=None,
+    compare_models=False,
+    already_cropped=False,
+):
+    start = time.perf_counter()
+
+    results = {}
     trace = []
 
-    # 1. Önce Gemini API (Function Calling) dene
-    if api_key:
-        try:
-            client = genai.Client(api_key=api_key)
-            config = types.GenerateContentConfig(
-                system_instruction=SYSTEM_PROMPT,
-                tools=[analyze_metadata, perform_ela, analyze_frequency],
-                automatic_function_calling=types.AutomaticFunctionCallingConfig(disable=True),
-            )
-            contents = [f"Lütfen '{image_path}' yolundaki görüntüyü tüm araçları kullanarak analiz et ve raporla."]
+    # Mevcut adli araçları yerel olarak çalıştır.
+    with ANALYSIS_LOCK:
+        for name, function in TOOLS.items():
+            tool_start = time.perf_counter()
 
-            for _ in range(6):
-                response = client.models.generate_content(
-                    model="gemini-3.8-flash",
-                    contents=contents,
-                    config=config,
-                )
-                if not response.function_calls:
-                    return {
-                        "report": f"*[Gemini API ile üretildi]*\n\n{response.text}",
-                        "trace": trace,
-                        "ela_image": "temp_ela.png",
-                        "fft_image": "temp_fft.png",
-                    }
+            try:
+                result = function(image_path)
 
-                contents.append(response.candidates[0].content)
-                tool_parts = []
-                for call in response.function_calls:
-                    fn_name = call.name
-                    fn_args = dict(call.args) if call.args else {}
-                    fn_args["image_path"] = image_path
-                    res = TOOL_MAP[fn_name](**fn_args) if fn_name in TOOL_MAP else {"error": "Bilinmeyen araç"}
-                    trace.append({"tool": fn_name, "args": fn_args, "result": res})
-                    tool_parts.append(
-                        types.Part.from_function_response(name=fn_name, response={"result": res})
-                    )
-                contents.append(types.Content(role="user", parts=tool_parts))
-        except Exception as e:
-            trace.append({"tool": "gemini_fallback", "note": f"Gemini yanıt vermedi ({e}), yerel moda geçiliyor."})
+            except Exception as error:
+                result = {
+                    "success": False,
+                    "error": str(error),
+                }
 
-    # 2. Gemini başarısız olursa araçları yerelde çalıştır ve Ollama'ya sor
-    local_trace, results = _run_tools_locally(image_path)
-    trace.extend(local_trace)
+            results[name] = result
 
-    ollama_prompt = (
-        f"{SYSTEM_PROMPT}\n\n"
-        f"Aşağıda '{image_path}' görüntüsü için çalıştırılan adli görüntü işleme araçlarının sonuçları var:\n"
-        f"{json.dumps(results, ensure_ascii=False, indent=2)}\n\n"
-        "Bu teknik verilere dayanarak Türkçe, anlaşılır ve profesyonel bir adli analiz raporu yaz."
+            trace.append({
+                "tool": name,
+                "duration_seconds": round(
+                    time.perf_counter() - tool_start,
+                    3,
+                ),
+                "result": result,
+            })
+
+        ela_bytes = read_evidence(
+            results["ELA"],
+            "ela_image_path",
+        )
+
+        fft_bytes = read_evidence(
+            results["FFT"],
+            "spectrum_image_path",
+        )
+
+    # Derin öğrenme analizi
+    model_start = time.perf_counter()
+
+    try:
+        model_result = run_deepfake_inference(
+            image_path,
+            model_name=model_name,
+            compare_models=compare_models,
+            already_cropped=already_cropped,
+        )
+
+    except Exception as error:
+        model_result = {
+            "status": "error",
+            "message": str(error),
+        }
+
+    model_seconds = round(
+        time.perf_counter() - model_start,
+        3,
     )
-    ollama_report = _call_ollama(ollama_prompt)
-    final_report = ollama_report if ollama_report else _build_local_report(results)
 
     return {
-        "report": final_report,
+        "results": results,
         "trace": trace,
-        "ela_image": "temp_ela.png",
-        "fft_image": "temp_fft.png",
+        "model": model_result,
+        "ela_bytes": ela_bytes,
+        "fft_bytes": fft_bytes,
+        "report": build_report(
+            results,
+            model_result,
+        ),
+        "model_seconds": model_seconds,
+        "total_seconds": round(
+            time.perf_counter() - start,
+            3,
+        ),
     }
+
+
+def generate_ollama_report(analysis):
+    results = analysis["results"]
+    model = analysis["model"]
+
+    meta = results.get("EXIF", {})
+    ela = results.get("ELA", {})
+    fft = results.get("FFT", {})
+
+    selected = model.get("selected_model")
+
+    compact = {
+        "EXIF": {
+            "success": meta.get("success"),
+            "has_exif": bool(meta.get("exif")),
+            "software_trace_found": meta.get(
+                "software_trace_found"
+            ),
+        },
+        "ELA": {
+            "success": ela.get("success"),
+            "mean_difference": ela.get(
+                "mean_difference"
+            ),
+            "max_difference": ela.get(
+                "max_difference"
+            ),
+        },
+        "FFT": {
+            "success": fft.get("success"),
+            "high_frequency_energy_ratio": fft.get(
+                "high_frequency_energy_ratio"
+            ),
+        },
+        "model_status": model.get("status"),
+        "model_prediction": model.get(
+            "predictions", {}
+        ).get(selected),
+    }
+
+    prompt = (
+        "Türkçe, kısa ve bilimsel bir görüntü "
+        "analiz raporu oluştur.\n"
+        "EXIF metadata bilgisidir.\n"
+        "ELA Error Level Analysis anlamına gelir.\n"
+        "FFT Fast Fourier Transform anlamına gelir.\n"
+        "Sadece verilen teknik sonuçları yorumla.\n"
+        "Yeni sayı, kanıt veya sonuç uydurma.\n"
+        "Model skorlarını kesin doğruluk olasılığı "
+        "olarak ifade etme.\n"
+        "Model tahmini yoksa sahte veya gerçek "
+        "kararı verme.\n"
+        "Başarısız analizleri kanıt olarak kullanma.\n"
+        "En fazla 5 kısa madde yaz.\n\n"
+        + json.dumps(
+            compact,
+            ensure_ascii=False,
+            default=str,
+        )
+    )
+
+    payload = json.dumps({
+        "model": OLLAMA_MODEL,
+        "prompt": prompt,
+        "stream": False,
+        "keep_alive": "5m",
+        "options": {
+            "temperature": 0.1,
+            "num_predict": 180,
+            "num_ctx": 4096,
+        },
+    }).encode("utf-8")
+
+    request = urllib.request.Request(
+        "http://localhost:11434/api/generate",
+        data=payload,
+        headers={
+            "Content-Type": "application/json"
+        },
+        method="POST",
+    )
+
+    with urllib.request.urlopen(
+        request,
+        timeout=60,
+    ) as response:
+        data = json.loads(
+            response.read().decode("utf-8")
+        )
+
+    text = data.get("response", "").strip()
+
+    if not text:
+        raise RuntimeError(
+            "Ollama boş yanıt verdi."
+        )
+
+    return text
