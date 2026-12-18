@@ -31,7 +31,8 @@ CHECKPOINTS = ROOT / "checkpoints"
 st.title("Deepfake Forensics Agent")
 
 st.caption(
-    "Derin öğrenme ve dijital adli görüntü analizi"
+    "Derin öğrenme ve dijital adli görüntü "
+    "ve video analizi"
 )
 
 models = available_models()
@@ -45,7 +46,11 @@ with st.sidebar:
 
     st.header("Analiz Ayarları")
 
-    st.caption("Yerel çalışma · Harici API gerektirmez")
+    st.caption(
+        "Yerel çalışma · Harici API gerektirmez"
+    )
+
+    st.subheader("Görüntü analizi ayarları")
 
     if models:
 
@@ -89,7 +94,10 @@ with st.sidebar:
         "- Grad-CAM\n"
         "- EXIF metadata\n"
         "- ELA sıkıştırma analizi\n"
-        "- FFT frekans analizi"
+        "- FFT frekans analizi\n"
+        "- Video kare analizi\n"
+        "- SRM tabanlı tespit\n"
+        "- BiGRU Temporal Attention"
     )
 
     st.caption(
@@ -102,8 +110,9 @@ with st.sidebar:
 # SEKMELER
 # ==================================================
 
-analysis_tab, performance_tab = st.tabs([
+analysis_tab, video_tab, performance_tab = st.tabs([
     "Görüntü Analizi",
+    "Video Analizi",
     "Model Performansı",
 ])
 
@@ -141,7 +150,10 @@ with analysis_tab:
             != analysis_key
         ):
 
-            st.session_state["analysis_key"] = analysis_key
+            st.session_state["analysis_key"] = (
+                analysis_key
+            )
+
             st.session_state["analysis"] = None
             st.session_state["ollama_report"] = None
             st.session_state["pdf_data"] = None
@@ -201,7 +213,9 @@ with analysis_tab:
                                 already_cropped=already_cropped,
                             )
 
-                            st.session_state["analysis"] = result
+                            st.session_state["analysis"] = (
+                                result
+                            )
 
                 except Exception as error:
 
@@ -443,7 +457,9 @@ with analysis_tab:
 
             if model.get("errors"):
 
-                with st.expander("Model teknik uyarıları"):
+                with st.expander(
+                    "Model teknik uyarıları"
+                ):
 
                     st.json(model["errors"])
 
@@ -532,7 +548,9 @@ with analysis_tab:
 
             st.divider()
 
-            st.subheader("Yapay Zekâ Destekli Rapor")
+            st.subheader(
+                "Yapay Zekâ Destekli Rapor"
+            )
 
             st.caption(
                 "İsteğe bağlı yerel Qwen 2.5 3B analizi."
@@ -580,6 +598,30 @@ with analysis_tab:
                     "içerebilir. Teknik bulgular "
                     "esas alınmalıdır."
                 )
+
+
+# ==================================================
+# VİDEO ANALİZİ
+# ==================================================
+
+with video_tab:
+
+    try:
+
+        from video_dashboard import render_video_dashboard
+
+        render_video_dashboard()
+
+    except Exception as error:
+
+        st.error(
+            f"Video analiz modülü hatası: {error}"
+        )
+
+        st.caption(
+            "Görüntü analizi ve diğer uygulama "
+            "özellikleri kullanılmaya devam edilebilir."
+        )
 
 
 # ==================================================
